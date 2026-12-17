@@ -1,45 +1,55 @@
 # ted
 
-a minimal line-oriented terminal text editor in a single C file. it uses
-plain POSIX terminal i/o, no dependencies, no full-screen ui.
+A minimal, line-oriented terminal text editor in a single C file. It uses
+plain POSIX terminal I/O and has no dependencies: no ncurses, no
+full-screen UI.
 
-## name
+## Name
 
-a fun fact: `ted` is `ed`, the classic gnu line editor, with a `t` for
-terminal. ed, but for your terminal.
+`ted` is `ed` - the classic GNU line editor - with a `t` for terminal:
+ed, but for your terminal.
 
-## build
+## Build
 
     make
 
-## install
+You need a C99 compiler and a POSIX system (Linux, the BSDs or macOS).
 
-to run it as `ted` from any directory, put the binary on your `PATH`:
+## Install
 
-    make install
+To run `ted` from any directory, install it into `/usr/local/bin`. This
+needs root, so use `sudo` (or `doas` on systems that have it instead):
 
-this copies it to `/usr/local/bin/ted` (may need `sudo`). to install
-elsewhere:
+    sudo make install
+
+    doas make install
+
+To install without root:
 
     make install PREFIX=$HOME/.local
 
-`$HOME/.local/bin` is on `PATH` on most systems; `make uninstall` removes it.
+Then make sure `$HOME/.local/bin` is on your `PATH`.
 
-## run
+`make uninstall` removes the installed binary.
 
-    ./ted
-    ./ted notes.txt
+## Usage
 
-without a file name ted asks for one with `file: `.
+    ted
+    ted notes.txt
 
-## keys
+Without a file name, ted asks for one with `file: `.
 
-    ctrl-s  save
-    ctrl-x  exit
-    ctrl-f  find
-    ctrl-k  cut line
-    ctrl-u  paste
-    ctrl-h  help
+## Keys
 
-arrow keys move the cursor, backspace and delete remove text, esc closes
-prompts and help. exiting with unsaved changes asks `save changes? [y/n]`.
+| Key | Action |
+| --- | --- |
+| `ctrl-s` | save |
+| `ctrl-x` | exit |
+| `ctrl-f` | find |
+| `ctrl-k` | cut line |
+| `ctrl-u` | paste |
+| `ctrl-h` | help |
+
+Arrow keys move the cursor, backspace and delete remove text, and `esc`
+closes prompts and help. Exiting with unsaved changes asks
+`save changes? [y/n]`.

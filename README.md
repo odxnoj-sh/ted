@@ -3,6 +3,11 @@
 a minimal line-oriented terminal text editor in a single C file. it uses
 plain POSIX terminal i/o, no dependencies, no full-screen ui.
 
+## name
+
+a fun fact: `ted` is `ed`, the classic gnu line editor, with a `t` for
+terminal. ed, but for your terminal.
+
 ## build
 
     make

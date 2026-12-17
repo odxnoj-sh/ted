@@ -7,6 +7,19 @@ plain POSIX terminal i/o, no dependencies, no full-screen ui.
 
     make
 
+## install
+
+to run it as `ted` from any directory, put the binary on your `PATH`:
+
+    make install
+
+this copies it to `/usr/local/bin/ted` (may need `sudo`). to install
+elsewhere:
+
+    make install PREFIX=$HOME/.local
+
+`$HOME/.local/bin` is on `PATH` on most systems; `make uninstall` removes it.
+
 ## run
 
     ./ted

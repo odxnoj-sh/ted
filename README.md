@@ -1,4 +1,4 @@
-# ted
+# Ted
 
 A minimal, line-oriented terminal text editor in a single C file. It uses
 plain POSIX terminal I/O and has no dependencies: no ncurses, no
@@ -51,5 +51,4 @@ Without a file name, ted asks for one with `file: `.
 | `ctrl-h` | help |
 
 Arrow keys move the cursor, backspace and delete remove text, and `esc`
-closes prompts and help. Exiting with unsaved changes asks
-`save changes? [y/n]`.
+closes prompts and help.

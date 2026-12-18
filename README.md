@@ -1,8 +1,8 @@
 # Ted
 
 A minimal, line-oriented terminal text editor in a single C file. It uses
-plain POSIX terminal I/O and has no dependencies: no ncurses, no
-full-screen UI.
+plain POSIX terminal I/O and has no dependencies: no ncurses, no alternate
+screen buffer.
 
 ## Name
 
@@ -53,9 +53,18 @@ Without a file name, ted asks for one with `file: `.
 | `ctrl-u` | paste |
 | `ctrl-z` | undo |
 | `ctrl-y` | redo |
+| `ctrl-l` | redraw |
 | `ctrl-h` | help |
 
-Arrow keys move the cursor, `home`/`end` jump to the line edges, backspace
-and delete remove text, and `esc` closes prompts and help. `ctrl-f` keeps
-the last query: pressing enter again finds the next match, wrapping at the
-end of the file.
+Arrow keys move the cursor, `home`/`end` jump to the line edges, `pgup`/`pgdn`
+move a page, backspace and delete remove text, and `esc` closes prompts and
+help. `ctrl-f` keeps the last query: pressing enter again finds the next
+match, wrapping at the end of the file.
+
+The view scrolls when the file is taller than the terminal. Prompts and
+messages appear on the bottom line. If the process is stopped with
+`SIGTSTP`, it restores the terminal and redraws when resumed.
+
+## License
+
+MIT. See `LICENSE`.

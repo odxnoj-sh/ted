@@ -64,6 +64,34 @@ printf '\033[FX\023\030' | "$TED" "$F" >/dev/null 2>&1
 printf 'helloX' > "$W"
 check "end"
 
+mk40() {
+    : > "$F"
+    i=0
+    while [ "$i" -lt 40 ]; do
+        printf 'line%02d\n' "$i" >> "$F"
+        i=$((i + 1))
+    done
+}
+
+mk40
+printf '\033[6~X\023\030' | "$TED" "$F" >/dev/null 2>&1
+[ "$(sed -n '23p' "$F")" = "Xline22" ] || bad "page down"
+
+mk40
+printf '\033[6~\033[5~Y\023\030' | "$TED" "$F" >/dev/null 2>&1
+[ "$(sed -n '1p' "$F")" = "Yline00" ] || bad "page up"
+
+mk40
+i=0
+{
+    while [ "$i" -lt 30 ]; do
+        printf '\033[B'
+        i=$((i + 1))
+    done
+    printf 'X\023\030'
+} | "$TED" "$F" >/dev/null 2>&1
+[ "$(sed -n '31p' "$F")" = "Xline30" ] || bad "scroll with arrows"
+
 printf 'keep' > "$F"
 printf 'Q\030n' | "$TED" "$F" >/dev/null 2>&1
 printf 'keep' > "$W"

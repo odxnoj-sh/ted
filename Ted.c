@@ -30,8 +30,14 @@ static int raw_on;
 static int dirty;
 static int pushback = -1;
 static size_t twidth = 80;
+static size_t theight = 24;
+static size_t trows = 23;
+static size_t anchor;
+static size_t vrow;
+static size_t srow;
 static char *lastfind;
 static volatile sig_atomic_t winched;
+static volatile sig_atomic_t tstp_req;
 
 typedef struct {
     size_t pos;
@@ -45,7 +51,7 @@ static size_t hist_n;
 static size_t hist_cap;
 static size_t hist_at;
 
-enum { K_NONE = 256, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_DEL, K_HOME, K_END, K_ESC, K_EOF, K_RESIZE };
+enum { K_NONE = 256, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_DEL, K_HOME, K_END, K_PGUP, K_PGDN, K_ESC, K_EOF, K_RESIZE, K_SUSPEND };
 
 static void wr(const char *s, size_t n) {
     while (n) {
@@ -93,6 +99,13 @@ static void onwinch(int sig) {
 }
 #endif
 
+#ifdef SIGTSTP
+static void ontstp(int sig) {
+    (void)sig;
+    tstp_req = 1;
+}
+#endif
+
 static void catchsig(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -105,6 +118,10 @@ static void catchsig(void) {
 #ifdef SIGWINCH
     sa.sa_handler = onwinch;
     sigaction(SIGWINCH, &sa, NULL);
+#endif
+#ifdef SIGTSTP
+    sa.sa_handler = ontstp;
+    sigaction(SIGTSTP, &sa, NULL);
 #endif
 }
 
@@ -120,13 +137,21 @@ static void setraw(void) {
     raw_on = 1;
 }
 
-static void getwidth(void) {
+static void getsize(void) {
     struct winsize w;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_col > 0) {
-        twidth = w.ws_col;
-        return;
+    size_t rows = 24, cols = 80;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0) {
+        if (w.ws_row > 0) rows = w.ws_row;
+        if (w.ws_col > 0) cols = w.ws_col;
+    } else if (ioctl(STDIN_FILENO, TIOCGWINSZ, &w) == 0) {
+        if (w.ws_row > 0) rows = w.ws_row;
+        if (w.ws_col > 0) cols = w.ws_col;
     }
-    if (ioctl(STDIN_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_col > 0) twidth = w.ws_col;
+    if (rows < 2) rows = 2;
+    if (cols < 1) cols = 1;
+    theight = rows;
+    trows = rows - 1;
+    twidth = cols;
 }
 
 static void oom(void) {
@@ -311,10 +336,159 @@ static size_t rowat(size_t p) {
     return r;
 }
 
-static size_t srows(const char *s) {
-    size_t r = 0, c = 0;
-    scan(s, strlen(s), &r, &c);
-    return r;
+static size_t nextrow(size_t p) {
+    size_t col = 0;
+    while (p < tlen) {
+        unsigned char ch = (unsigned char)text[p];
+        if (ch == '\n') return p + 1;
+        if (ch == '\t') {
+            size_t t = (col + 8) & ~(size_t)7;
+            if (t >= twidth) return p + 1;
+            col = t;
+            p++;
+        } else if (ch < 0x20 || ch == 0x7f) {
+            p++;
+        } else {
+            size_t l = u8len(ch);
+            int w;
+            if (l == 0 || l > tlen - p) l = 1;
+            w = u8width(text + p, l);
+            if ((size_t)w > twidth) w = (int)twidth;
+            if (col + (size_t)w > twidth) return p;
+            col += (size_t)w;
+            p += l;
+        }
+    }
+    return p;
+}
+
+static size_t row_start_for(size_t target) {
+    size_t i = 0, row = 0, col = 0, rs = 0;
+    while (i < tlen && row < target) {
+        unsigned char ch = (unsigned char)text[i];
+        if (ch == '\n') {
+            i++;
+            row++;
+            col = 0;
+            rs = i;
+        } else if (ch == '\t') {
+            size_t t = (col + 8) & ~(size_t)7;
+            if (t >= twidth) {
+                i++;
+                row++;
+                col = 0;
+                rs = i;
+            } else {
+                col = t;
+                i++;
+            }
+        } else if (ch < 0x20 || ch == 0x7f) {
+            i++;
+        } else {
+            size_t l = u8len(ch);
+            int w;
+            if (l == 0 || l > tlen - i) l = 1;
+            w = u8width(text + i, l);
+            if ((size_t)w > twidth) w = (int)twidth;
+            if (col + (size_t)w > twidth) {
+                row++;
+                col = 0;
+                rs = i;
+            }
+            col += (size_t)w;
+            i += l;
+        }
+    }
+    return rs;
+}
+
+static size_t pos_in_row(size_t p, size_t col) {
+    size_t c = 0;
+    while (p < tlen) {
+        unsigned char ch = (unsigned char)text[p];
+        size_t l, w;
+        if (ch == '\n') break;
+        if (ch == '\t') {
+            size_t t = (c + 8) & ~(size_t)7;
+            if (t >= twidth) break;
+            l = 1;
+            w = t - c;
+        } else if (ch < 0x20 || ch == 0x7f) {
+            l = 1;
+            w = 0;
+        } else {
+            l = u8len(ch);
+            if (l == 0 || l > tlen - p) l = 1;
+            w = (size_t)u8width(text + p, l);
+            if (w > twidth) w = twidth;
+        }
+        if (c + w > twidth) break;
+        if (c + w > col) break;
+        c += w;
+        p += l;
+        if (c >= twidth) break;
+    }
+    return p;
+}
+
+static void gotorow(size_t row, size_t col) {
+    if (row < srow) mv(srow - row, 'A');
+    else if (row > srow) mv(row - srow, 'B');
+    ws("\r");
+    mv(col, 'C');
+    srow = row;
+}
+
+static void reserve_screen(void) {
+    size_t i;
+    gotorow(0, 0);
+    for (i = 0; i < theight; i++) ws("\n");
+    mv(theight, 'A');
+    ws("\r");
+    srow = 0;
+}
+
+static void printrow(size_t a, size_t b) {
+    size_t s = a, i;
+    for (i = a; i < b; i++) {
+        unsigned char ch = (unsigned char)text[i];
+        if (ch == '\r' || (ch < 0x20 && ch != '\t') || ch == 0x7f) {
+            if (i > s) wr(text + s, i - s);
+            s = i + 1;
+        }
+    }
+    if (b > s) wr(text + s, b - s);
+}
+
+static void render(void) {
+    size_t p, row, q, e, ar, ac, vr, cr, cc;
+    vpos(cur, &ar, &ac);
+    if (ar < vrow) vr = ar > trows / 2 ? ar - trows / 2 : 0;
+    else if (ar - vrow >= trows) vr = ar - (trows - 1);
+    else vr = vrow;
+    vrow = vr;
+    anchor = row_start_for(vr);
+    cr = ar - vr;
+    cc = ac;
+    if (cc >= twidth) cc = twidth - 1;
+    gotorow(0, 0);
+    p = anchor;
+    row = 0;
+    for (;;) {
+        size_t lr = 0, lc = 0;
+        q = nextrow(p);
+        e = q > p && text[q - 1] == '\n' ? q - 1 : q;
+        if (e > p) scan(text + p, e - p, &lr, &lc);
+        printrow(p, e);
+        if (lc != twidth) ws("\x1b[K");
+        ws("\n");
+        if (row + 1 >= trows || q >= tlen) break;
+        p = q;
+        row++;
+    }
+    ws("\x1b[J");
+    srow = row + 1;
+    gotorow(cr, cc);
 }
 
 static size_t prevc(size_t p) {
@@ -345,80 +519,9 @@ static size_t adv(size_t p, size_t n, size_t lim) {
     return p;
 }
 
-static void gotoline(void) {
-    size_t ls = bol(cur);
-    size_t lr, lc, cr, cc;
-    vpos(ls, &lr, &lc);
-    vpos(cur, &cr, &cc);
-    mv(cr - lr, 'A');
-    ws("\r");
-}
-
-static void moveto(size_t a, size_t b) {
-    size_t ar, ac, br, bc;
-    vpos(a, &ar, &ac);
-    vpos(b, &br, &bc);
-    if (br > ar) mv(br - ar, 'B');
-    else if (br < ar) mv(ar - br, 'A');
-    ws("\r");
-    mv(bc, 'C');
-}
-
-static void wrline(size_t a, size_t b) {
-    size_t s = a, i;
-    for (i = a; i < b; i++) {
-        if (text[i] == '\r') {
-            if (i > s) wr(text + s, i - s);
-            s = i + 1;
-        }
-    }
-    if (b > s) wr(text + s, b - s);
-}
-
-static void redraw(size_t anchor, size_t up) {
-    size_t er = 0, ec = 0, cr = 0, cc = 0;
-    size_t p = anchor;
-    size_t base;
-    scan(text + anchor, tlen - anchor, &er, &ec);
-    scan(text + anchor, cur - anchor, &cr, &cc);
-    mv(up, 'A');
-    ws("\r");
-    while (p < tlen) {
-        size_t e = eol(p);
-        size_t lr = 0, lc = 0;
-        scan(text + p, e - p, &lr, &lc);
-        wrline(p, e);
-        if (lc != twidth) ws("\x1b[K");
-        if (e < tlen) {
-            ws("\n");
-            p = e + 1;
-        } else {
-            p = e;
-        }
-    }
-    base = er;
-    if (ec == twidth) {
-        ws(" \b");
-        base++;
-    }
-    ws("\x1b[J");
-    mv(base - cr, 'A');
-    ws("\r");
-    mv(cc, 'C');
-}
-
-static void redraw_edit(size_t oldrow, size_t oldline) {
-    size_t nl = bol(cur);
-    size_t anchor = nl < oldline ? nl : oldline;
-    redraw(anchor, oldrow - rowat(anchor));
-}
-
 static void undo(void) {
     Hist *e;
-    size_t orow, ol;
     if (!hist_at) return;
-    orow = rowat(cur);
-    ol = bol(cur);
     hist_at--;
     e = &hist[hist_at];
     if (e->ins) {
@@ -428,15 +531,12 @@ static void undo(void) {
         put(e->pos, e->data, e->del);
         cur = e->pos;
     }
-    redraw_edit(orow, ol);
+    render();
 }
 
 static void redo(void) {
     Hist *e;
-    size_t orow, ol;
     if (hist_at >= hist_n) return;
-    orow = rowat(cur);
-    ol = bol(cur);
     e = &hist[hist_at];
     hist_at++;
     if (e->ins) {
@@ -446,14 +546,40 @@ static void redo(void) {
         zap(e->pos, e->del);
         cur = e->pos;
     }
-    redraw_edit(orow, ol);
+    render();
 }
 
-static void resize(void) {
-    size_t a = bol(cur);
-    size_t up = rowat(cur) - rowat(a);
-    getwidth();
-    redraw(a, up);
+static void resize_view(void) {
+    winched = 0;
+    gotorow(0, 0);
+    getsize();
+    reserve_screen();
+    vrow = rowat(anchor);
+    render();
+}
+
+static void resume_view(void) {
+    srow = 0;
+    ws("\r");
+    resize_view();
+}
+
+static void suspend_self(void) {
+    tstp_req = 0;
+#ifdef SIGTSTP
+    {
+        struct sigaction sa;
+        restore();
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = SIG_DFL;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGTSTP, &sa, NULL);
+        raise(SIGTSTP);
+        catchsig();
+        setraw();
+        resume_view();
+    }
+#endif
 }
 
 static int getb(void) {
@@ -463,10 +589,13 @@ static int getb(void) {
         pushback = -1;
         return p;
     }
+    if (tstp_req) return K_SUSPEND;
+    if (winched) return K_RESIZE;
     for (;;) {
         ssize_t n = read(STDIN_FILENO, &c, 1);
         if (n == 1) return c;
         if (n < 0 && errno == EINTR) {
+            if (tstp_req) return K_SUSPEND;
             if (winched) return K_RESIZE;
             continue;
         }
@@ -477,23 +606,27 @@ static int getb(void) {
 static int ready(int ms) {
     fd_set f;
     struct timeval tv;
+    int r;
     if (pushback >= 0) return 1;
     FD_ZERO(&f);
     FD_SET(STDIN_FILENO, &f);
     tv.tv_sec = ms / 1000;
     tv.tv_usec = (ms % 1000) * 1000;
-    return select(STDIN_FILENO + 1, &f, NULL, NULL, &tv) > 0;
+    r = select(STDIN_FILENO + 1, &f, NULL, NULL, &tv);
+    if (r < 0 && errno == EINTR) return 1;
+    return r > 0;
 }
 
 static int key(void) {
     int c = getb();
     char s[16];
     size_t n = 0;
-    if (c == K_RESIZE) return K_RESIZE;
+    if (c == K_RESIZE || c == K_SUSPEND) return c;
     if (c < 0) return K_EOF;
     if (c != 0x1b) return c;
     if (!ready(30)) return K_ESC;
     c = getb();
+    if (c == K_RESIZE || c == K_SUSPEND) return c;
     if (c != '[' && c != 'O') {
         pushback = c;
         return K_ESC;
@@ -502,7 +635,7 @@ static int key(void) {
         int d;
         if (!ready(30)) return K_ESC;
         d = getb();
-        if (d == K_RESIZE) return K_RESIZE;
+        if (d == K_RESIZE || d == K_SUSPEND) return d;
         if (d < 0) return K_ESC;
         if (n + 1 < sizeof s) s[n++] = (char)d;
         if (d >= 0x40 && d <= 0x7e) break;
@@ -513,9 +646,60 @@ static int key(void) {
     if (!strcmp(s, "C")) return K_RIGHT;
     if (!strcmp(s, "D")) return K_LEFT;
     if (!strcmp(s, "3~")) return K_DEL;
+    if (!strcmp(s, "5~")) return K_PGUP;
+    if (!strcmp(s, "6~")) return K_PGDN;
     if (!strcmp(s, "H") || !strcmp(s, "1~") || !strcmp(s, "7~")) return K_HOME;
     if (!strcmp(s, "F") || !strcmp(s, "4~") || !strcmp(s, "8~")) return K_END;
     return K_NONE;
+}
+
+static size_t strw(const char *s, size_t n) {
+    size_t i = 0, w = 0;
+    while (i < n) {
+        unsigned char ch = (unsigned char)s[i];
+        size_t l = u8len(ch);
+        if (ch < 0x20 || ch == 0x7f) {
+            i++;
+            continue;
+        }
+        if (l == 0 || l > n - i) l = 1;
+        w += (size_t)u8width(s + i, l);
+        i += l;
+    }
+    return w;
+}
+
+static size_t tailat(const char *s, size_t n, size_t avail) {
+    size_t total = strw(s, n);
+    size_t i = 0, w = 0;
+    if (total <= avail) return 0;
+    while (i < n && total - w > avail) {
+        unsigned char ch = (unsigned char)s[i];
+        size_t l = u8len(ch);
+        if (ch < 0x20 || ch == 0x7f) {
+            i++;
+            continue;
+        }
+        if (l == 0 || l > n - i) l = 1;
+        w += (size_t)u8width(s + i, l);
+        i += l;
+    }
+    return i;
+}
+
+static void status_draw(const char *prompt, const char *s, size_t n) {
+    size_t pw = strw(prompt, strlen(prompt));
+    size_t avail = twidth > pw + 1 ? twidth - pw - 1 : 0;
+    size_t start = tailat(s, n, avail);
+    gotorow(trows, 0);
+    ws("\x1b[K");
+    ws(prompt);
+    if (n > start) wr(s + start, n - start);
+}
+
+static void status_clear(void) {
+    gotorow(trows, 0);
+    ws("\x1b[K");
 }
 
 static char *ask(const char *prompt, const char *init, int *ok) {
@@ -530,19 +714,25 @@ static char *ask(const char *prompt, const char *init, int *ok) {
     }
     for (;;) {
         int k;
-        ws("\r\x1b[K");
-        ws(prompt);
-        if (n) wr(s, n);
+        status_draw(prompt, s, n);
         k = key();
+        if (k == K_RESIZE) {
+            resize_view();
+            continue;
+        }
+        if (k == K_SUSPEND) {
+            suspend_self();
+            continue;
+        }
         if (k == K_ESC || k == K_EOF) {
             *ok = 0;
-            ws("\r\x1b[K");
+            status_clear();
             free(s);
             return NULL;
         }
         if (k == '\r' || k == '\n') {
             *ok = 1;
-            ws("\r\x1b[K");
+            status_clear();
             if (n == c) {
                 char *p = realloc(s, n + 1);
                 if (!p) {
@@ -580,25 +770,54 @@ static char *ask(const char *prompt, const char *init, int *ok) {
 }
 
 static int askyn(void) {
+    int r;
     for (;;) {
         int k;
-        ws("\r\x1b[Ksave changes? [y/n]");
+        status_draw("", "save changes? [y/n]", 19);
         k = key();
-        if (k == 'y' || k == 'Y') return 1;
-        if (k == 'n' || k == 'N') return 0;
-        if (k == K_ESC || k == K_EOF) return -1;
+        if (k == K_RESIZE) {
+            resize_view();
+            continue;
+        }
+        if (k == K_SUSPEND) {
+            suspend_self();
+            continue;
+        }
+        if (k == 'y' || k == 'Y') {
+            r = 1;
+            break;
+        }
+        if (k == 'n' || k == 'N') {
+            r = 0;
+            break;
+        }
+        if (k == K_ESC || k == K_EOF) {
+            r = -1;
+            break;
+        }
     }
+    status_clear();
+    return r;
 }
 
-static void notice(size_t a, const char *m) {
-    gotoline();
-    ws("\r\x1b[K");
-    ws(m);
+static void notice(const char *m) {
+    status_draw("", m, strlen(m));
     for (;;) {
         int k = key();
+        if (k == K_RESIZE) {
+            resize_view();
+            status_draw("", m, strlen(m));
+            continue;
+        }
+        if (k == K_SUSPEND) {
+            suspend_self();
+            status_draw("", m, strlen(m));
+            continue;
+        }
         if (k != K_NONE) break;
     }
-    redraw(a, 0);
+    status_clear();
+    render();
 }
 
 static int writeall(int fd) {
@@ -675,10 +894,8 @@ static int save(void) {
 }
 
 static void find(void) {
-    size_t a = bol(cur);
     int ok = 0;
     char *q;
-    gotoline();
     q = ask("find: ", lastfind, &ok);
     if (ok && q && q[0]) {
         size_t qn = strlen(q);
@@ -711,11 +928,10 @@ static void find(void) {
         q = NULL;
     }
     free(q);
-    redraw(a, 0);
+    render();
 }
 
 static void cutline(void) {
-    size_t orow = rowat(cur);
     size_t ol = bol(cur);
     size_t e = eol(cur);
     size_t n = e - ol;
@@ -725,18 +941,14 @@ static void cutline(void) {
     hist_add(ol, 0, n, text + ol);
     cur = ol;
     zap(ol, n);
-    redraw_edit(orow, ol);
+    render();
 }
 
 static void pasteline(void) {
-    size_t orow;
-    size_t ol;
     if (!cutlen) return;
-    orow = rowat(cur);
-    ol = bol(cur);
     hist_add(cur, cutlen, 0, cut);
     put(cur, cut, cutlen);
-    redraw_edit(orow, ol);
+    render();
 }
 
 static const char helptext[] =
@@ -753,20 +965,46 @@ static const char helptext[] =
     "esc  close help\n";
 
 static void showhelp(void) {
-    size_t a = bol(cur);
-    size_t up = srows(helptext);
-    gotoline();
-    ws("\x1b[J");
-    ws(helptext);
+    const char *p = helptext;
     for (;;) {
-        int k = key();
-        if (k == K_ESC || k == K_EOF) break;
+        const char *page = p;
+        size_t row = 0;
+        gotorow(0, 0);
+        while (*p && row < trows) {
+            const char *e = strchr(p, '\n');
+            size_t n = e ? (size_t)(e - p) : strlen(p);
+            wr(p, n);
+            ws("\x1b[K\n");
+            row++;
+            p = e ? e + 1 : p + n;
+        }
+        ws("\x1b[J");
+        srow = row;
+        if (*p) status_draw("", "more", 4);
+        else status_clear();
+        for (;;) {
+            int k = key();
+            if (k == K_RESIZE) {
+                resize_view();
+                return;
+            }
+            if (k == K_SUSPEND) {
+                suspend_self();
+                p = page;
+                status_clear();
+                break;
+            }
+            if (k == K_ESC || k == K_EOF) {
+                status_clear();
+                render();
+                return;
+            }
+            if (*p) break;
+        }
     }
-    redraw(a, up);
 }
 
 static void lineup(void) {
-    size_t o = cur;
     size_t ls = bol(cur);
     size_t ps;
     size_t idx;
@@ -774,11 +1012,10 @@ static void lineup(void) {
     ps = bol(ls - 1);
     idx = ccount(ls, cur);
     cur = adv(ps, idx, ls - 1);
-    moveto(o, cur);
+    render();
 }
 
 static void linedown(void) {
-    size_t o = cur;
     size_t ls = bol(cur);
     size_t le = eol(cur);
     size_t ns;
@@ -787,7 +1024,34 @@ static void linedown(void) {
     ns = le + 1;
     idx = ccount(ls, cur);
     cur = adv(ns, idx, eol(ns));
-    moveto(o, cur);
+    render();
+}
+
+static void pagemove(int dir) {
+    size_t ar, ac, maxrow, step, tr;
+    vpos(cur, &ar, &ac);
+    if (ac >= twidth) ac = twidth - 1;
+    maxrow = rowat(tlen);
+    step = trows > 1 ? trows - 1 : 1;
+    if (dir > 0) {
+        size_t maxv = maxrow >= trows - 1 ? maxrow - (trows - 1) : 0;
+        tr = ar + step;
+        if (tr > maxrow) tr = maxrow;
+        vrow += step;
+        if (vrow > maxv) vrow = maxv;
+    } else {
+        if (!ar) return;
+        tr = ar > step ? ar - step : 0;
+        vrow = vrow > step ? vrow - step : 0;
+    }
+    cur = pos_in_row(row_start_for(tr), ac);
+    render();
+}
+
+static void redraw_screen(void) {
+    ws("\x1b[H");
+    srow = 0;
+    render();
 }
 
 static void load(void) {
@@ -820,32 +1084,31 @@ static void edit(void) {
         int k;
         if (winched) {
             winched = 0;
-            resize();
+            resize_view();
         }
         k = key();
         if (k == K_RESIZE) {
             winched = 0;
-            resize();
+            resize_view();
+            continue;
+        }
+        if (k == K_SUSPEND) {
+            suspend_self();
             continue;
         }
         if (k == K_EOF) return;
         if (k == 0x13) {
-            size_t a = bol(cur);
             int e = save();
             if (e) {
                 char m[256];
                 snprintf(m, sizeof m, "save failed: %s", strerror(e));
-                notice(a, m);
+                notice(m);
             }
         } else if (k == 0x18) {
             if (dirty) {
-                size_t a = bol(cur);
-                int r;
-                gotoline();
-                r = askyn();
+                int r = askyn();
                 if (r < 0) {
-                    ws("\r\x1b[K");
-                    redraw(a, 0);
+                    render();
                     continue;
                 }
                 if (r == 1) {
@@ -853,15 +1116,14 @@ static void edit(void) {
                     if (e) {
                         char m[256];
                         snprintf(m, sizeof m, "save failed: %s", strerror(e));
-                        notice(a, m);
+                        notice(m);
                         continue;
                     }
                 }
-                ws("\r\x1b[K");
-                redraw(a, 0);
+                render();
             }
-            moveto(cur, tlen);
-            ws("\n");
+            gotorow(trows, 0);
+            ws("\x1b[K\n");
             return;
         } else if (k == 0x06) {
             find();
@@ -877,65 +1139,59 @@ static void edit(void) {
             redo();
         } else if (k == 0x7f) {
             if (cur) {
-                size_t orow = rowat(cur);
-                size_t ol = bol(cur);
                 size_t p = prevc(cur);
                 hist_add(p, 0, cur - p, text + p);
                 zap(p, cur - p);
-                redraw_edit(orow, ol);
+                render();
             }
         } else if (k == K_DEL) {
             if (cur < tlen) {
-                size_t orow = rowat(cur);
-                size_t ol = bol(cur);
                 size_t q = nextc(cur);
                 hist_add(cur, 0, q - cur, text + cur);
                 zap(cur, q - cur);
-                redraw_edit(orow, ol);
+                render();
             }
         } else if (k == K_LEFT) {
             if (cur) {
-                size_t o = cur;
                 cur = prevc(cur);
-                moveto(o, cur);
+                render();
             }
         } else if (k == K_RIGHT) {
             if (cur < tlen) {
-                size_t o = cur;
                 cur = nextc(cur);
-                moveto(o, cur);
+                render();
             }
         } else if (k == K_UP) {
             lineup();
         } else if (k == K_DOWN) {
             linedown();
+        } else if (k == K_PGUP) {
+            pagemove(-1);
+        } else if (k == K_PGDN) {
+            pagemove(1);
+        } else if (k == 0x0c) {
+            redraw_screen();
         } else if (k == K_HOME) {
-            size_t o = cur;
             size_t b = bol(cur);
             if (b != cur) {
                 cur = b;
-                moveto(o, cur);
+                render();
             }
         } else if (k == K_END) {
-            size_t o = cur;
             size_t b = eol(cur);
             if (b != cur) {
                 cur = b;
-                moveto(o, cur);
+                render();
             }
         } else if (k == '\r' || k == '\n') {
-            size_t orow = rowat(cur);
-            size_t ol = bol(cur);
             hist_add(cur, 1, 0, "\n");
             put(cur, "\n", 1);
-            redraw_edit(orow, ol);
+            render();
         } else if ((k >= 0x20 && k <= 0xff && k != 0x7f) || k == '\t') {
-            size_t orow = rowat(cur);
-            size_t ol = bol(cur);
             char c = (char)k;
             hist_add(cur, 1, 0, &c);
             put(cur, &c, 1);
-            redraw_edit(orow, ol);
+            render();
         }
     }
 }
@@ -1003,8 +1259,11 @@ int main(int argc, char **argv) {
     catchsig();
     setraw();
     load();
-    getwidth();
-    redraw(0, 0);
+    getsize();
+    reserve_screen();
+    anchor = 0;
+    vrow = 0;
+    render();
     edit();
     restore();
     return 0;

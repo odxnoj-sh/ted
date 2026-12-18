@@ -74,6 +74,24 @@ printf 'Q\030y' | "$TED" "$F" >/dev/null 2>&1
 printf 'Qz' > "$W"
 check "save changes"
 
+if [ "$(id -u)" -ne 0 ]; then
+    printf 'old' > "$F"
+    chmod 444 "$F"
+    printf 'Q\023 \030n' | "$TED" "$F" >/dev/null 2>&1
+    chmod 644 "$F"
+    printf 'old' > "$W"
+    check "failed save keeps file"
+fi
+
+printf 'target' > "$TMP/real"
+ln -sf "$TMP/real" "$TMP/link"
+printf 'X\023\030' | "$TED" "$TMP/link" >/dev/null 2>&1
+F=$TMP/real
+printf 'Xtarget' > "$W"
+check "save through symlink"
+[ -L "$TMP/link" ] || bad "symlink replaced"
+F=$TMP/f
+
 (cd "$TMP" && printf 'n.txt\nhi\023\030' | "$TED" >/dev/null 2>&1)
 F=$TMP/n.txt
 printf 'hi' > "$W"

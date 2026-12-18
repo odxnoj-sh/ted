@@ -1,9 +1,10 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE 1
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <locale.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,8 +12,10 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <unistd.h>
+#include <wchar.h>
 
 static char *text;
 static size_t tlen;
@@ -235,33 +238,71 @@ static size_t eol(size_t p) {
     return p;
 }
 
-static void cell(unsigned char ch, size_t *row, size_t *col) {
-    if (ch == '\n') {
-        (*row)++;
-        *col = 0;
-    } else if (ch == '\t') {
-        size_t c = (*col + 8) & ~(size_t)7;
-        if (c >= twidth) {
-            (*row)++;
-            c = 0;
-        }
-        *col = c;
-    } else if (ch < 0x20 || ch == 0x7f || (ch & 0xC0) == 0x80) {
-        return;
-    } else {
-        if (*col + 1 > twidth) {
-            (*row)++;
-            *col = 0;
-        }
-        (*col)++;
+static size_t u8len(unsigned char c) {
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) return 2;
+    if ((c & 0xF0) == 0xE0) return 3;
+    if ((c & 0xF8) == 0xF0) return 4;
+    return 0;
+}
+
+static int u8width(const char *s, size_t n) {
+    size_t l = u8len((unsigned char)s[0]);
+    unsigned int cp;
+    size_t i;
+    int w;
+    if (l < 2 || l > n) return 1;
+    cp = (unsigned char)s[0] & (0xFF >> (l + 1));
+    for (i = 1; i < l; i++) {
+        if (((unsigned char)s[i] & 0xC0) != 0x80) return 1;
+        cp = (cp << 6) | ((unsigned char)s[i] & 0x3F);
     }
+    w = wcwidth((wchar_t)cp);
+    return w < 0 ? 1 : w;
+}
+
+static void scan(const char *s, size_t n, size_t *row, size_t *col) {
+    size_t r = *row;
+    size_t c = *col;
+    size_t i = 0;
+    while (i < n) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == '\n') {
+            r++;
+            c = 0;
+            i++;
+        } else if (ch == '\t') {
+            size_t t = (c + 8) & ~(size_t)7;
+            if (t >= twidth) {
+                r++;
+                t = 0;
+            }
+            c = t;
+            i++;
+        } else if (ch < 0x20 || ch == 0x7f) {
+            i++;
+        } else {
+            size_t l = u8len(ch);
+            int w;
+            if (l == 0 || l > n - i) l = 1;
+            w = u8width(s + i, l);
+            if ((size_t)w > twidth) w = (int)twidth;
+            if (c + (size_t)w > twidth) {
+                r++;
+                c = 0;
+            }
+            c += (size_t)w;
+            i += l;
+        }
+    }
+    *row = r;
+    *col = c;
 }
 
 static void vpos(size_t p, size_t *row, size_t *col) {
-    size_t r = 0, c = 0, i;
-    for (i = 0; i < p; i++) cell((unsigned char)text[i], &r, &c);
-    *row = r;
-    *col = c;
+    *row = 0;
+    *col = 0;
+    scan(text, p, row, col);
 }
 
 static size_t rowat(size_t p) {
@@ -272,7 +313,7 @@ static size_t rowat(size_t p) {
 
 static size_t srows(const char *s) {
     size_t r = 0, c = 0;
-    while (*s) cell((unsigned char)*s++, &r, &c);
+    scan(s, strlen(s), &r, &c);
     return r;
 }
 
@@ -335,22 +376,17 @@ static void wrline(size_t a, size_t b) {
 }
 
 static void redraw(size_t anchor, size_t up) {
-    size_t r = 0, c = 0, cr = 0, cc = 0, i;
+    size_t er = 0, ec = 0, cr = 0, cc = 0;
     size_t p = anchor;
     size_t base;
-    for (i = anchor; i <= tlen; i++) {
-        if (i == cur) {
-            cr = r;
-            cc = c;
-        }
-        if (i < tlen) cell((unsigned char)text[i], &r, &c);
-    }
+    scan(text + anchor, tlen - anchor, &er, &ec);
+    scan(text + anchor, cur - anchor, &cr, &cc);
     mv(up, 'A');
     ws("\r");
     while (p < tlen) {
         size_t e = eol(p);
         size_t lr = 0, lc = 0;
-        for (i = p; i < e; i++) cell((unsigned char)text[i], &lr, &lc);
+        scan(text + p, e - p, &lr, &lc);
         wrline(p, e);
         if (lc != twidth) ws("\x1b[K");
         if (e < tlen) {
@@ -360,8 +396,8 @@ static void redraw(size_t anchor, size_t up) {
             p = e;
         }
     }
-    base = r;
-    if (c == twidth) {
+    base = er;
+    if (ec == twidth) {
         ws(" \b");
         base++;
     }
@@ -565,27 +601,75 @@ static void notice(size_t a, const char *m) {
     redraw(a, 0);
 }
 
-static int save(void) {
-    int fd;
-    int e;
+static int writeall(int fd) {
     size_t off = 0;
-    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (fd < 0) return errno;
     while (off < tlen) {
         ssize_t w = write(fd, text + off, tlen - off);
         if (w < 0) {
             if (errno == EINTR) continue;
-            e = errno;
-            close(fd);
-            return e;
+            return errno;
         }
-        if (w == 0) {
-            close(fd);
-            return EIO;
-        }
+        if (w == 0) return EIO;
         off += (size_t)w;
     }
-    if (close(fd) < 0) return errno;
+    return 0;
+}
+
+static int save(void) {
+    struct stat st;
+    int have = stat(path, &st) == 0;
+    char *rp = have ? realpath(path, NULL) : NULL;
+    const char *dst = rp ? rp : path;
+    int fd;
+    int e = 0;
+    if (have && access(dst, W_OK) < 0) {
+        e = errno;
+        free(rp);
+        return e;
+    }
+    if (have && !S_ISREG(st.st_mode)) {
+        fd = open(dst, O_WRONLY, 0);
+        if (fd < 0) {
+            e = errno;
+        } else {
+            e = writeall(fd);
+            if (close(fd) < 0 && !e) e = errno;
+        }
+        free(rp);
+        if (e) return e;
+        dirty = 0;
+        return 0;
+    }
+    {
+        const char *slash = strrchr(dst, '/');
+        size_t dlen = slash ? (size_t)(slash - dst) + 1 : 0;
+        char *tmp = malloc(dlen + 12);
+        if (!tmp) oom();
+        if (dlen) memcpy(tmp, dst, dlen);
+        memcpy(tmp + dlen, ".tedXXXXXX", 11);
+        fd = mkstemp(tmp);
+        if (fd < 0) {
+            e = errno;
+            free(tmp);
+            free(rp);
+            return e;
+        }
+        if (have) {
+            fchmod(fd, st.st_mode & 07777);
+        } else {
+            mode_t m = umask(0);
+            umask(m);
+            fchmod(fd, 0666 & ~m);
+        }
+        e = writeall(fd);
+        if (!e && fsync(fd) < 0) e = errno;
+        if (close(fd) < 0 && !e) e = errno;
+        if (!e && rename(tmp, dst) < 0) e = errno;
+        if (e) unlink(tmp);
+        free(tmp);
+    }
+    free(rp);
+    if (e) return e;
     dirty = 0;
     return 0;
 }
@@ -900,6 +984,7 @@ static char *readline_prompt(void) {
 }
 
 int main(int argc, char **argv) {
+    setlocale(LC_CTYPE, "");
     if (argc > 1) {
         path = argv[1];
     } else {

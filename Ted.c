@@ -32,6 +32,9 @@ static int pushback = -1;
 static size_t twidth = 80;
 static size_t theight = 24;
 static size_t trows = 23;
+static size_t gutter;
+static size_t gdigits;
+static size_t cwidth = 80;
 static size_t anchor;
 static size_t vrow;
 static size_t srow;
@@ -63,6 +66,8 @@ static size_t hist_cap;
 static size_t hist_at;
 
 enum { K_NONE = 256, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_DEL, K_HOME, K_END, K_PGUP, K_PGDN, K_ESC, K_EOF, K_RESIZE, K_SUSPEND };
+
+static size_t lineno(size_t p);
 
 static void rawout(const char *s, size_t n) {
     while (n) {
@@ -201,6 +206,25 @@ static void getsize(void) {
     theight = rows;
     trows = rows - 1;
     twidth = cols;
+}
+
+static void setlayout(void) {
+    size_t n = lineno(tlen);
+    size_t d = 1, g;
+    while (n >= 10) {
+        n /= 10;
+        d++;
+    }
+    g = d + 1;
+    if (g + 1 > twidth) {
+        gutter = 0;
+        gdigits = 0;
+        cwidth = twidth;
+        return;
+    }
+    gutter = g;
+    gdigits = d;
+    cwidth = twidth - g;
 }
 
 static void oom(void) {
@@ -348,7 +372,7 @@ static void scan(const char *s, size_t n, size_t *row, size_t *col) {
             i++;
         } else if (ch == '\t') {
             size_t t = (c + 8) & ~(size_t)7;
-            if (t >= twidth) {
+            if (t >= cwidth) {
                 r++;
                 t = 0;
             }
@@ -361,8 +385,8 @@ static void scan(const char *s, size_t n, size_t *row, size_t *col) {
             int w;
             if (l == 0 || l > n - i) l = 1;
             w = u8width(s + i, l);
-            if ((size_t)w > twidth) w = (int)twidth;
-            if (c + (size_t)w > twidth) {
+            if ((size_t)w > cwidth) w = (int)cwidth;
+            if (c + (size_t)w > cwidth) {
                 r++;
                 c = 0;
             }
@@ -393,7 +417,7 @@ static size_t nextrow(size_t p) {
         if (ch == '\n') return p + 1;
         if (ch == '\t') {
             size_t t = (col + 8) & ~(size_t)7;
-            if (t >= twidth) return p + 1;
+            if (t >= cwidth) return p + 1;
             col = t;
             p++;
         } else if (ch < 0x20 || ch == 0x7f) {
@@ -403,8 +427,8 @@ static size_t nextrow(size_t p) {
             int w;
             if (l == 0 || l > tlen - p) l = 1;
             w = u8width(text + p, l);
-            if ((size_t)w > twidth) w = (int)twidth;
-            if (col + (size_t)w > twidth) return p;
+            if ((size_t)w > cwidth) w = (int)cwidth;
+            if (col + (size_t)w > cwidth) return p;
             col += (size_t)w;
             p += l;
         }
@@ -423,7 +447,7 @@ static size_t row_start_for(size_t target) {
             rs = i;
         } else if (ch == '\t') {
             size_t t = (col + 8) & ~(size_t)7;
-            if (t >= twidth) {
+            if (t >= cwidth) {
                 i++;
                 row++;
                 col = 0;
@@ -439,8 +463,8 @@ static size_t row_start_for(size_t target) {
             int w;
             if (l == 0 || l > tlen - i) l = 1;
             w = u8width(text + i, l);
-            if ((size_t)w > twidth) w = (int)twidth;
-            if (col + (size_t)w > twidth) {
+            if ((size_t)w > cwidth) w = (int)cwidth;
+            if (col + (size_t)w > cwidth) {
                 row++;
                 col = 0;
                 rs = i;
@@ -460,7 +484,7 @@ static size_t pos_in_row(size_t p, size_t col) {
         if (ch == '\n') break;
         if (ch == '\t') {
             size_t t = (c + 8) & ~(size_t)7;
-            if (t >= twidth) break;
+            if (t >= cwidth) break;
             l = 1;
             w = t - c;
         } else if (ch < 0x20 || ch == 0x7f) {
@@ -470,13 +494,13 @@ static size_t pos_in_row(size_t p, size_t col) {
             l = u8len(ch);
             if (l == 0 || l > tlen - p) l = 1;
             w = (size_t)u8width(text + p, l);
-            if (w > twidth) w = twidth;
+            if (w > cwidth) w = cwidth;
         }
-        if (c + w > twidth) break;
+        if (c + w > cwidth) break;
         if (c + w > col) break;
         c += w;
         p += l;
-        if (c >= twidth) break;
+        if (c >= cwidth) break;
     }
     return p;
 }
@@ -522,17 +546,65 @@ static void rowput(const char *s, size_t n) {
     rlen += n;
 }
 
-static void buildrow(size_t a, size_t b) {
-    size_t s = a, i;
+static void rowspace(size_t n) {
+    static const char sp[] = "        ";
+    while (n) {
+        size_t k = n > 8 ? 8 : n;
+        rowput(sp, k);
+        n -= k;
+    }
+}
+
+static void append_gutter(size_t n, int show) {
+    char b[32];
+    int k;
+    size_t len, pad;
+    if (!gutter) return;
+    if (!show) {
+        rowspace(gutter);
+        return;
+    }
+    k = snprintf(b, sizeof b, "%zu", n);
+    if (k <= 0) {
+        rowspace(gutter);
+        return;
+    }
+    len = (size_t)k;
+    if (len > sizeof b - 1) len = sizeof b - 1;
+    pad = gdigits > len ? gdigits - len : 0;
+    rowput("\x1b[2m", 4);
+    rowspace(pad);
+    rowput(b, len);
+    rowput(" ", 1);
+    rowput("\x1b[0m", 4);
+}
+
+static void buildrow(size_t a, size_t b, size_t ln, int show) {
+    size_t i = a, col = 0;
     rlen = 0;
-    for (i = a; i < b; i++) {
+    append_gutter(ln, show);
+    while (i < b) {
         unsigned char ch = (unsigned char)text[i];
         if (ch == '\r' || (ch < 0x20 && ch != '\t') || ch == 0x7f) {
-            if (i > s) rowput(text + s, i - s);
-            s = i + 1;
+            i++;
+        } else if (ch == '\t') {
+            size_t t = (col + 8) & ~(size_t)7;
+            if (t < cwidth) {
+                rowspace(t - col);
+                col = t;
+            }
+            i++;
+        } else {
+            size_t l = u8len(ch);
+            int w;
+            if (l == 0 || l > b - i) l = 1;
+            w = u8width(text + i, l);
+            if ((size_t)w > cwidth) w = (int)cwidth;
+            rowput(text + i, l);
+            col += (size_t)w;
+            i += l;
         }
     }
-    if (b > s) rowput(text + s, b - s);
 }
 
 static void cache_ready(void) {
@@ -594,7 +666,11 @@ static void draw_tilde(size_t row) {
 static void status_bar(void);
 
 static void render(void) {
-    size_t p, row, q, e, ar, ac, vr, cr, cc, lr, lc;
+    size_t p, row, q, e, ar, ac, vr, cr, cc, lr, lc, ln;
+    int nlrow = 0;
+    size_t og = gutter, oc = cwidth;
+    setlayout();
+    if (gutter != og || cwidth != oc) cvalid = 0;
     vpos(cur, &ar, &ac);
     if (ar < vrow) vr = ar > trows / 2 ? ar - trows / 2 : 0;
     else if (ar - vrow >= trows) vr = ar - (trows - 1);
@@ -603,25 +679,31 @@ static void render(void) {
     anchor = row_start_for(vr);
     cr = ar - vr;
     cc = ac;
-    if (cc >= twidth) cc = twidth - 1;
+    if (cc >= cwidth) cc = cwidth - 1;
     cache_ready();
     p = anchor;
     row = 0;
+    ln = lineno(anchor);
     for (;;) {
+        int start;
         q = nextrow(p);
         e = q > p && text[q - 1] == '\n' ? q - 1 : q;
         lr = 0;
         lc = 0;
         if (e > p) scan(text + p, e - p, &lr, &lc);
-        buildrow(p, e);
-        draw_content(row, lc == twidth);
+        nlrow = q > p && text[q - 1] == '\n';
+        start = p == 0 || text[p - 1] == '\n';
+        buildrow(p, e, ln, start && e > p);
+        draw_content(row, lc == cwidth);
         if (row + 1 >= trows || q >= tlen) break;
+        if (nlrow) ln++;
         p = q;
         row++;
     }
     if (q >= tlen) {
         if (e < q && row + 1 < trows) {
             rlen = 0;
+            rowspace(gutter);
             row++;
             draw_content(row, 0);
         }
@@ -631,7 +713,7 @@ static void render(void) {
         }
     }
     status_bar();
-    gotorow(cr, cc);
+    gotorow(cr, gutter + cc);
 }
 
 static size_t prevc(size_t p) {
@@ -696,6 +778,7 @@ static void resize_view(void) {
     winched = 0;
     gotorow(0, 0);
     getsize();
+    setlayout();
     reserve_screen();
     vrow = rowat(anchor);
     cvalid = 0;
@@ -1259,7 +1342,7 @@ static void linedown(void) {
 static void pagemove(int dir) {
     size_t ar, ac, maxrow, step, tr;
     vpos(cur, &ar, &ac);
-    if (ac >= twidth) ac = twidth - 1;
+    if (ac >= cwidth) ac = cwidth - 1;
     maxrow = rowat(tlen);
     step = trows > 1 ? trows - 1 : 1;
     if (dir > 0) {

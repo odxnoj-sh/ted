@@ -588,7 +588,7 @@ static void draw_tilde(size_t row) {
     clen[row] = 1;
     ckind[row] = 2;
     gotorow(row, 0);
-    ws("\x1b[K\x1b[37m~\x1b[0m");
+    ws("\x1b[K\x1b[39m~\x1b[0m");
 }
 
 static void status_bar(void);

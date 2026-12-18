@@ -1,5 +1,16 @@
 # Ted
 
+```
+1   _                _
+2  | |_    ___    __| |
+3  | __|  / _ \  / _` |
+4  | |_  |  __/ | (_| |
+5   \__|  \___|  \__,_|
+
+~
+~
+```
+
 A small terminal text editor in one C file. It uses plain POSIX terminal
 I/O, so there is no ncurses and no alternate screen to deal with.
 

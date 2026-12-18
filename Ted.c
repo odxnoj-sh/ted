@@ -1,4 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -80,10 +83,12 @@ static void onsig(int sig) {
     _exit(1);
 }
 
+#ifdef SIGWINCH
 static void onwinch(int sig) {
     (void)sig;
     winched = 1;
 }
+#endif
 
 static void catchsig(void) {
     struct sigaction sa;
@@ -94,8 +99,10 @@ static void catchsig(void) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
     sigaction(SIGQUIT, &sa, NULL);
+#ifdef SIGWINCH
     sa.sa_handler = onwinch;
     sigaction(SIGWINCH, &sa, NULL);
+#endif
 }
 
 static void setraw(void) {

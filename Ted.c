@@ -38,6 +38,17 @@ static size_t srow;
 static char *lastfind;
 static volatile sig_atomic_t winched;
 static volatile sig_atomic_t tstp_req;
+static char *obuf;
+static size_t olen;
+static size_t ocap;
+static char **crow;
+static size_t *clen;
+static unsigned char *ckind;
+static size_t crows;
+static int cvalid;
+static char *rbuf;
+static size_t rlen;
+static size_t rcap;
 
 typedef struct {
     size_t pos;
@@ -53,7 +64,7 @@ static size_t hist_at;
 
 enum { K_NONE = 256, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_DEL, K_HOME, K_END, K_PGUP, K_PGDN, K_ESC, K_EOF, K_RESIZE, K_SUSPEND };
 
-static void wr(const char *s, size_t n) {
+static void rawout(const char *s, size_t n) {
     while (n) {
         ssize_t r = write(STDOUT_FILENO, s, n);
         if (r < 0) {
@@ -64,6 +75,44 @@ static void wr(const char *s, size_t n) {
         s += (size_t)r;
         n -= (size_t)r;
     }
+}
+
+static void flushout(void) {
+    if (olen) {
+        rawout(obuf, olen);
+        olen = 0;
+    }
+}
+
+static void wr(const char *s, size_t n) {
+    if (!n) return;
+    if (n > SIZE_MAX - olen) {
+        flushout();
+        rawout(s, n);
+        return;
+    }
+    if (olen + n > ocap) {
+        size_t want = olen + n;
+        size_t nc = ocap ? ocap : 4096;
+        char *p;
+        while (nc < want) {
+            if (nc > SIZE_MAX / 2) {
+                nc = want;
+                break;
+            }
+            nc *= 2;
+        }
+        p = obuf ? realloc(obuf, nc) : malloc(nc);
+        if (!p) {
+            flushout();
+            rawout(s, n);
+            return;
+        }
+        obuf = p;
+        ocap = nc;
+    }
+    memcpy(obuf + olen, s, n);
+    olen += n;
 }
 
 static void ws(const char *s) {
@@ -156,7 +205,8 @@ static void getsize(void) {
 
 static void oom(void) {
     restore();
-    ws("out of memory\n");
+    flushout();
+    rawout("out of memory\n", 14);
     exit(1);
 }
 
@@ -448,22 +498,103 @@ static void reserve_screen(void) {
     srow = 0;
 }
 
-static void printrow(size_t a, size_t b) {
+static void rowput(const char *s, size_t n) {
+    char *p;
+    size_t want;
+    if (!n) return;
+    if (rlen > SIZE_MAX - n) oom();
+    want = rlen + n;
+    if (want > rcap) {
+        size_t nc = rcap ? rcap : 256;
+        while (nc < want) {
+            if (nc > SIZE_MAX / 2) {
+                nc = want;
+                break;
+            }
+            nc *= 2;
+        }
+        p = realloc(rbuf, nc);
+        if (!p) oom();
+        rbuf = p;
+        rcap = nc;
+    }
+    memcpy(rbuf + rlen, s, n);
+    rlen += n;
+}
+
+static void buildrow(size_t a, size_t b) {
     size_t s = a, i;
+    rlen = 0;
     for (i = a; i < b; i++) {
         unsigned char ch = (unsigned char)text[i];
         if (ch == '\r' || (ch < 0x20 && ch != '\t') || ch == 0x7f) {
-            if (i > s) wr(text + s, i - s);
+            if (i > s) rowput(text + s, i - s);
             s = i + 1;
         }
     }
-    if (b > s) wr(text + s, b - s);
+    if (b > s) rowput(text + s, b - s);
+}
+
+static void cache_ready(void) {
+    size_t i;
+    if (!cvalid) {
+        for (i = 0; i < crows; i++) ckind[i] = 0;
+        cvalid = 1;
+    }
+    if (crows < trows) {
+        char **np = realloc(crow, trows * sizeof *crow);
+        size_t *nl;
+        unsigned char *nk;
+        if (!np) oom();
+        crow = np;
+        nl = realloc(clen, trows * sizeof *clen);
+        if (!nl) oom();
+        clen = nl;
+        nk = realloc(ckind, trows * sizeof *ckind);
+        if (!nk) oom();
+        ckind = nk;
+        for (i = crows; i < trows; i++) {
+            crow[i] = NULL;
+            clen[i] = 0;
+            ckind[i] = 0;
+        }
+        crows = trows;
+    }
+}
+
+static void draw_content(size_t row, int full) {
+    char *p;
+    if (ckind[row] == 1 && clen[row] == rlen && (!rlen || !memcmp(crow[row], rbuf, rlen))) return;
+    if (rlen) {
+        p = realloc(crow[row], rlen);
+        if (!p) oom();
+        crow[row] = p;
+        memcpy(p, rbuf, rlen);
+    }
+    clen[row] = rlen;
+    ckind[row] = 1;
+    gotorow(row, 0);
+    wr(rbuf, rlen);
+    if (!full) ws("\x1b[K");
+}
+
+static void draw_tilde(size_t row) {
+    if (ckind[row] == 2) return;
+    if (!crow[row]) {
+        crow[row] = malloc(1);
+        if (!crow[row]) oom();
+    }
+    crow[row][0] = '~';
+    clen[row] = 1;
+    ckind[row] = 2;
+    gotorow(row, 0);
+    ws("\x1b[K\x1b[34m~\x1b[0m");
 }
 
 static void status_bar(void);
 
 static void render(void) {
-    size_t p, row, q, e, ar, ac, vr, cr, cc;
+    size_t p, row, q, e, ar, ac, vr, cr, cc, lr, lc;
     vpos(cur, &ar, &ac);
     if (ar < vrow) vr = ar > trows / 2 ? ar - trows / 2 : 0;
     else if (ar - vrow >= trows) vr = ar - (trows - 1);
@@ -473,29 +604,32 @@ static void render(void) {
     cr = ar - vr;
     cc = ac;
     if (cc >= twidth) cc = twidth - 1;
-    gotorow(0, 0);
+    cache_ready();
     p = anchor;
     row = 0;
     for (;;) {
-        size_t lr = 0, lc = 0;
         q = nextrow(p);
         e = q > p && text[q - 1] == '\n' ? q - 1 : q;
+        lr = 0;
+        lc = 0;
         if (e > p) scan(text + p, e - p, &lr, &lc);
-        printrow(p, e);
-        if (lc != twidth) ws("\x1b[K");
-        ws("\n");
+        buildrow(p, e);
+        draw_content(row, lc == twidth);
         if (row + 1 >= trows || q >= tlen) break;
         p = q;
         row++;
     }
-    ws("\x1b[J");
     if (q >= tlen) {
-        while (row + 1 < trows) {
-            ws("\x1b[K\x1b[2m~\x1b[0m\n");
+        if (e < q && row + 1 < trows) {
+            rlen = 0;
             row++;
+            draw_content(row, 0);
+        }
+        while (row + 1 < trows) {
+            row++;
+            draw_tilde(row);
         }
     }
-    srow = row + 1;
     status_bar();
     gotorow(cr, cc);
 }
@@ -564,6 +698,7 @@ static void resize_view(void) {
     getsize();
     reserve_screen();
     vrow = rowat(anchor);
+    cvalid = 0;
     render();
 }
 
@@ -578,6 +713,7 @@ static void suspend_self(void) {
 #ifdef SIGTSTP
     {
         struct sigaction sa;
+        flushout();
         restore();
         memset(&sa, 0, sizeof sa);
         sa.sa_handler = SIG_DFL;
@@ -593,6 +729,7 @@ static void suspend_self(void) {
 
 static int getb(void) {
     unsigned char c;
+    flushout();
     if (pushback >= 0) {
         int p = pushback;
         pushback = -1;
@@ -716,12 +853,13 @@ static void status_bar(void) {
     const char *name = path ? path : "";
     const char *slash = strrchr(name, '/');
     char pos[64];
-    size_t pw, avail, used, nl, st, room, ps;
+    size_t w, pw, avail, used, nl, st, room, ps;
     if (slash && slash[1]) name = slash + 1;
     if (!name[0]) name = "untitled";
     snprintf(pos, sizeof pos, "%zu,%zu", lineno(cur), ccount(bol(cur), cur) + 1);
     pw = strw(pos, strlen(pos));
-    avail = twidth > pw + 2 ? twidth - pw - 2 : 0;
+    w = twidth > 4 ? twidth - 1 : twidth;
+    avail = w > pw + 2 ? w - pw - 2 : 0;
     gotorow(trows, 0);
     ws("\x1b[1;7m ");
     used = 1;
@@ -731,16 +869,16 @@ static void status_bar(void) {
         wr(name + st, nl - st);
         used += strw(name + st, nl - st);
     }
-    if (dirty && used + 4 + pw + 1 <= twidth) {
+    if (dirty && used + 4 + pw + 1 <= w) {
         ws(" [+]");
         used += 4;
     }
-    if (twidth > used + pw) {
-        padspace(twidth - used - pw);
+    if (w > used + pw) {
+        padspace(w - used - pw);
         ws(pos);
-        used = twidth;
+        used = w;
     } else {
-        room = twidth > used ? twidth - used : 0;
+        room = w > used ? w - used : 0;
         ps = tailat(pos, strlen(pos), room);
         if (strlen(pos) > ps) {
             wr(pos + ps, strlen(pos) - ps);
@@ -1033,6 +1171,7 @@ static void showhelp(void) {
     for (;;) {
         const char *page = p;
         size_t row = 0;
+        cvalid = 0;
         gotorow(0, 0);
         while (*p && row < trows) {
             const char *e = strchr(p, '\n');
@@ -1091,6 +1230,7 @@ static int confirm_quit(void) {
 static void leave(void) {
     gotorow(trows, 0);
     ws("\x1b[K\n");
+    flushout();
 }
 
 static void lineup(void) {
@@ -1140,6 +1280,7 @@ static void pagemove(int dir) {
 static void redraw_screen(void) {
     ws("\x1b[H");
     srow = 0;
+    cvalid = 0;
     render();
 }
 
@@ -1268,6 +1409,7 @@ static void edit(void) {
 static char *readline_prompt(void) {
     char *s = NULL;
     size_t n = 0, c = 0;
+    flushout();
     for (;;) {
         char ch;
         ssize_t r = read(STDIN_FILENO, &ch, 1);
@@ -1334,6 +1476,7 @@ int main(int argc, char **argv) {
     vrow = 0;
     render();
     edit();
+    flushout();
     restore();
     return 0;
 }

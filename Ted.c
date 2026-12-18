@@ -1237,6 +1237,8 @@ static void pasteline(void) {
 }
 
 static const char helptext[] =
+    "Ted 0.1 a minimal terminal text editor\n"
+    "\n"
     "ctrl-s  save\n"
     "ctrl-x  exit\n"
     "ctrl-f  find\n"

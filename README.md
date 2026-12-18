@@ -61,7 +61,9 @@ move a page, backspace and delete remove text, and `esc` closes prompts and
 help. `ctrl-f` keeps the last query: pressing enter again finds the next
 match, wrapping at the end of the file.
 
-The view scrolls when the file is taller than the terminal. Prompts and
+The view scrolls when the file is taller than the terminal. The bottom line
+shows the file name, `[+]` when there are unsaved changes, and the cursor
+position; rows past the end of the file are marked with `~`. Prompts and
 messages appear on the bottom line. If the process is stopped with
 `SIGTSTP`, it restores the terminal and redraws when resumed.
 

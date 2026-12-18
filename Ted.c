@@ -460,6 +460,8 @@ static void printrow(size_t a, size_t b) {
     if (b > s) wr(text + s, b - s);
 }
 
+static void status_bar(void);
+
 static void render(void) {
     size_t p, row, q, e, ar, ac, vr, cr, cc;
     vpos(cur, &ar, &ac);
@@ -487,7 +489,14 @@ static void render(void) {
         row++;
     }
     ws("\x1b[J");
+    if (q >= tlen) {
+        while (row + 1 < trows) {
+            ws("\x1b[K\x1b[2m~\x1b[0m\n");
+            row++;
+        }
+    }
     srow = row + 1;
+    status_bar();
     gotorow(cr, cc);
 }
 
@@ -685,6 +694,61 @@ static size_t tailat(const char *s, size_t n, size_t avail) {
         i += l;
     }
     return i;
+}
+
+static size_t lineno(size_t p) {
+    size_t n = 1, i;
+    for (i = 0; i < p && i < tlen; i++) {
+        if (text[i] == '\n') n++;
+    }
+    return n;
+}
+
+static void padspace(size_t n) {
+    while (n) {
+        size_t k = n > 32 ? 32 : n;
+        wr("                                ", k);
+        n -= k;
+    }
+}
+
+static void status_bar(void) {
+    const char *name = path ? path : "";
+    const char *slash = strrchr(name, '/');
+    char pos[64];
+    size_t pw, avail, used, nl, st, room, ps;
+    if (slash && slash[1]) name = slash + 1;
+    if (!name[0]) name = "untitled";
+    snprintf(pos, sizeof pos, "%zu,%zu", lineno(cur), ccount(bol(cur), cur) + 1);
+    pw = strw(pos, strlen(pos));
+    avail = twidth > pw + 2 ? twidth - pw - 2 : 0;
+    gotorow(trows, 0);
+    ws("\x1b[1;7m ");
+    used = 1;
+    nl = strlen(name);
+    st = tailat(name, nl, avail);
+    if (nl > st) {
+        wr(name + st, nl - st);
+        used += strw(name + st, nl - st);
+    }
+    if (dirty && used + 4 + pw + 1 <= twidth) {
+        ws(" [+]");
+        used += 4;
+    }
+    if (twidth > used + pw) {
+        padspace(twidth - used - pw);
+        ws(pos);
+        used = twidth;
+    } else {
+        room = twidth > used ? twidth - used : 0;
+        ps = tailat(pos, strlen(pos), room);
+        if (strlen(pos) > ps) {
+            wr(pos + ps, strlen(pos) - ps);
+            used += strw(pos + ps, strlen(pos) - ps);
+        }
+    }
+    if (used < twidth) padspace(twidth - used);
+    ws("\x1b[0m");
 }
 
 static void status_draw(const char *prompt, const char *s, size_t n) {
@@ -1004,6 +1068,31 @@ static void showhelp(void) {
     }
 }
 
+static int save_notice(void) {
+    int e = save();
+    if (e) {
+        char m[256];
+        snprintf(m, sizeof m, "save failed: %s", strerror(e));
+        notice(m);
+        return 0;
+    }
+    return 1;
+}
+
+static int confirm_quit(void) {
+    if (dirty) {
+        int r = askyn();
+        if (r < 0) return 0;
+        if (r == 1 && !save_notice()) return 0;
+    }
+    return 1;
+}
+
+static void leave(void) {
+    gotorow(trows, 0);
+    ws("\x1b[K\n");
+}
+
 static void lineup(void) {
     size_t ls = bol(cur);
     size_t ps;
@@ -1098,33 +1187,13 @@ static void edit(void) {
         }
         if (k == K_EOF) return;
         if (k == 0x13) {
-            int e = save();
-            if (e) {
-                char m[256];
-                snprintf(m, sizeof m, "save failed: %s", strerror(e));
-                notice(m);
-            }
+            if (save_notice()) render();
         } else if (k == 0x18) {
-            if (dirty) {
-                int r = askyn();
-                if (r < 0) {
-                    render();
-                    continue;
-                }
-                if (r == 1) {
-                    int e = save();
-                    if (e) {
-                        char m[256];
-                        snprintf(m, sizeof m, "save failed: %s", strerror(e));
-                        notice(m);
-                        continue;
-                    }
-                }
-                render();
+            if (confirm_quit()) {
+                leave();
+                return;
             }
-            gotorow(trows, 0);
-            ws("\x1b[K\n");
-            return;
+            render();
         } else if (k == 0x06) {
             find();
         } else if (k == 0x0b) {

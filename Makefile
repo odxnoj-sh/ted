@@ -7,8 +7,14 @@ all: ted
 ted: Ted.c
 	$(CC) $(CFLAGS) -o $@ Ted.c
 
+debug: Ted.c
+	$(CC) $(CFLAGS) -g -fsanitize=address,undefined -o ted-debug Ted.c
+
+test: ted
+	sh tests/run.sh ./ted
+
 clean:
-	rm -f ted
+	rm -f ted ted-debug
 
 install: ted
 	mkdir -p $(DESTDIR)$(PREFIX)/bin
@@ -17,4 +23,4 @@ install: ted
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/ted
 
-.PHONY: all clean install uninstall
+.PHONY: all debug test clean install uninstall

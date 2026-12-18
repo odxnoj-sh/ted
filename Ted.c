@@ -24,8 +24,22 @@ static int raw_on;
 static int dirty;
 static int pushback = -1;
 static size_t twidth = 80;
+static char *lastfind;
+static volatile sig_atomic_t winched;
 
-enum { K_NONE = 256, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_DEL, K_ESC, K_EOF };
+typedef struct {
+    size_t pos;
+    size_t ins;
+    size_t del;
+    char *data;
+} Hist;
+
+static Hist *hist;
+static size_t hist_n;
+static size_t hist_cap;
+static size_t hist_at;
+
+enum { K_NONE = 256, K_UP, K_DOWN, K_LEFT, K_RIGHT, K_DEL, K_HOME, K_END, K_ESC, K_EOF, K_RESIZE };
 
 static void wr(const char *s, size_t n) {
     while (n) {
@@ -66,6 +80,11 @@ static void onsig(int sig) {
     _exit(1);
 }
 
+static void onwinch(int sig) {
+    (void)sig;
+    winched = 1;
+}
+
 static void catchsig(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -75,6 +94,8 @@ static void catchsig(void) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
     sigaction(SIGQUIT, &sa, NULL);
+    sa.sa_handler = onwinch;
+    sigaction(SIGWINCH, &sa, NULL);
 }
 
 static void setraw(void) {
@@ -162,6 +183,39 @@ static void setcut(const char *s, size_t n) {
     }
     if (n) memcpy(cut, s, n);
     cutlen = n;
+}
+
+static void hist_add(size_t pos, size_t ins, size_t del, const char *data) {
+    size_t n = ins ? ins : del;
+    char *d = NULL;
+    if (n) {
+        d = malloc(n);
+        if (!d) oom();
+        memcpy(d, data, n);
+    }
+    while (hist_n > hist_at) {
+        hist_n--;
+        free(hist[hist_n].data);
+    }
+    if (hist_n == hist_cap) {
+        if (hist_cap >= 512) {
+            free(hist[0].data);
+            memmove(hist, hist + 1, (hist_n - 1) * sizeof *hist);
+            hist_n--;
+        } else {
+            size_t nc = hist_cap ? hist_cap * 2 : 64;
+            Hist *p = realloc(hist, nc * sizeof *hist);
+            if (!p) oom();
+            hist = p;
+            hist_cap = nc;
+        }
+    }
+    hist[hist_n].pos = pos;
+    hist[hist_n].ins = ins;
+    hist[hist_n].del = del;
+    hist[hist_n].data = d;
+    hist_n++;
+    hist_at = hist_n;
 }
 
 static size_t bol(size_t p) {
@@ -316,6 +370,49 @@ static void redraw_edit(size_t oldrow, size_t oldline) {
     redraw(anchor, oldrow - rowat(anchor));
 }
 
+static void undo(void) {
+    Hist *e;
+    size_t orow, ol;
+    if (!hist_at) return;
+    orow = rowat(cur);
+    ol = bol(cur);
+    hist_at--;
+    e = &hist[hist_at];
+    if (e->ins) {
+        zap(e->pos, e->ins);
+        cur = e->pos;
+    } else {
+        put(e->pos, e->data, e->del);
+        cur = e->pos;
+    }
+    redraw_edit(orow, ol);
+}
+
+static void redo(void) {
+    Hist *e;
+    size_t orow, ol;
+    if (hist_at >= hist_n) return;
+    orow = rowat(cur);
+    ol = bol(cur);
+    e = &hist[hist_at];
+    hist_at++;
+    if (e->ins) {
+        put(e->pos, e->data, e->ins);
+        cur = e->pos + e->ins;
+    } else {
+        zap(e->pos, e->del);
+        cur = e->pos;
+    }
+    redraw_edit(orow, ol);
+}
+
+static void resize(void) {
+    size_t a = bol(cur);
+    size_t up = rowat(cur) - rowat(a);
+    getwidth();
+    redraw(a, up);
+}
+
 static int getb(void) {
     unsigned char c;
     if (pushback >= 0) {
@@ -326,7 +423,10 @@ static int getb(void) {
     for (;;) {
         ssize_t n = read(STDIN_FILENO, &c, 1);
         if (n == 1) return c;
-        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EINTR) {
+            if (winched) return K_RESIZE;
+            continue;
+        }
         return -1;
     }
 }
@@ -346,6 +446,7 @@ static int key(void) {
     int c = getb();
     char s[16];
     size_t n = 0;
+    if (c == K_RESIZE) return K_RESIZE;
     if (c < 0) return K_EOF;
     if (c != 0x1b) return c;
     if (!ready(30)) return K_ESC;
@@ -358,6 +459,7 @@ static int key(void) {
         int d;
         if (!ready(30)) return K_ESC;
         d = getb();
+        if (d == K_RESIZE) return K_RESIZE;
         if (d < 0) return K_ESC;
         if (n + 1 < sizeof s) s[n++] = (char)d;
         if (d >= 0x40 && d <= 0x7e) break;
@@ -368,12 +470,21 @@ static int key(void) {
     if (!strcmp(s, "C")) return K_RIGHT;
     if (!strcmp(s, "D")) return K_LEFT;
     if (!strcmp(s, "3~")) return K_DEL;
+    if (!strcmp(s, "H") || !strcmp(s, "1~") || !strcmp(s, "7~")) return K_HOME;
+    if (!strcmp(s, "F") || !strcmp(s, "4~") || !strcmp(s, "8~")) return K_END;
     return K_NONE;
 }
 
-static char *ask(const char *prompt, int *ok) {
+static char *ask(const char *prompt, const char *init, int *ok) {
     char *s = NULL;
     size_t n = 0, c = 0;
+    if (init && init[0]) {
+        n = strlen(init);
+        c = n;
+        s = malloc(c);
+        if (!s) oom();
+        memcpy(s, init, n);
+    }
     for (;;) {
         int k;
         ws("\r\x1b[K");
@@ -477,17 +588,36 @@ static void find(void) {
     int ok = 0;
     char *q;
     gotoline();
-    q = ask("find: ", &ok);
+    q = ask("find: ", lastfind, &ok);
     if (ok && q && q[0]) {
         size_t qn = strlen(q);
+        size_t start = cur;
+        size_t pos = SIZE_MAX;
         size_t i;
-        for (i = cur; qn <= tlen - i; i++) {
-            if (!memcmp(text + i, q, qn)) {
-                while (i && ((unsigned char)text[i] & 0xC0) == 0x80) i--;
-                cur = i;
-                break;
+        if (cur < tlen && qn <= tlen - cur && !memcmp(text + cur, q, qn)) start = nextc(cur);
+        if (qn <= tlen) {
+            for (i = start; i <= tlen - qn; i++) {
+                if (!memcmp(text + i, q, qn)) {
+                    pos = i;
+                    break;
+                }
+            }
+            if (pos == SIZE_MAX) {
+                for (i = 0; i < start && i <= tlen - qn; i++) {
+                    if (!memcmp(text + i, q, qn)) {
+                        pos = i;
+                        break;
+                    }
+                }
             }
         }
+        if (pos != SIZE_MAX) {
+            while (pos && ((unsigned char)text[pos] & 0xC0) == 0x80) pos--;
+            cur = pos;
+        }
+        free(lastfind);
+        lastfind = q;
+        q = NULL;
     }
     free(q);
     redraw(a, 0);
@@ -501,6 +631,7 @@ static void cutline(void) {
     if (e < tlen) n++;
     if (!n) return;
     setcut(text + ol, n);
+    hist_add(ol, 0, n, text + ol);
     cur = ol;
     zap(ol, n);
     redraw_edit(orow, ol);
@@ -512,6 +643,7 @@ static void pasteline(void) {
     if (!cutlen) return;
     orow = rowat(cur);
     ol = bol(cur);
+    hist_add(cur, cutlen, 0, cut);
     put(cur, cut, cutlen);
     redraw_edit(orow, ol);
 }
@@ -594,7 +726,17 @@ static void load(void) {
 
 static void edit(void) {
     for (;;) {
-        int k = key();
+        int k;
+        if (winched) {
+            winched = 0;
+            resize();
+        }
+        k = key();
+        if (k == K_RESIZE) {
+            winched = 0;
+            resize();
+            continue;
+        }
         if (k == K_EOF) return;
         if (k == 0x13) {
             size_t a = bol(cur);
@@ -638,11 +780,16 @@ static void edit(void) {
             pasteline();
         } else if (k == 0x08) {
             showhelp();
+        } else if (k == 0x1a) {
+            undo();
+        } else if (k == 0x19) {
+            redo();
         } else if (k == 0x7f) {
             if (cur) {
                 size_t orow = rowat(cur);
                 size_t ol = bol(cur);
                 size_t p = prevc(cur);
+                hist_add(p, 0, cur - p, text + p);
                 zap(p, cur - p);
                 redraw_edit(orow, ol);
             }
@@ -651,6 +798,7 @@ static void edit(void) {
                 size_t orow = rowat(cur);
                 size_t ol = bol(cur);
                 size_t q = nextc(cur);
+                hist_add(cur, 0, q - cur, text + cur);
                 zap(cur, q - cur);
                 redraw_edit(orow, ol);
             }
@@ -670,15 +818,31 @@ static void edit(void) {
             lineup();
         } else if (k == K_DOWN) {
             linedown();
+        } else if (k == K_HOME) {
+            size_t o = cur;
+            size_t b = bol(cur);
+            if (b != cur) {
+                cur = b;
+                moveto(o, cur);
+            }
+        } else if (k == K_END) {
+            size_t o = cur;
+            size_t b = eol(cur);
+            if (b != cur) {
+                cur = b;
+                moveto(o, cur);
+            }
         } else if (k == '\r' || k == '\n') {
             size_t orow = rowat(cur);
             size_t ol = bol(cur);
+            hist_add(cur, 1, 0, "\n");
             put(cur, "\n", 1);
             redraw_edit(orow, ol);
         } else if ((k >= 0x20 && k <= 0xff && k != 0x7f) || k == '\t') {
             size_t orow = rowat(cur);
             size_t ol = bol(cur);
             char c = (char)k;
+            hist_add(cur, 1, 0, &c);
             put(cur, &c, 1);
             redraw_edit(orow, ol);
         }

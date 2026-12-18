@@ -15,6 +15,9 @@ ed, but for your terminal.
 
 You need a C99 compiler and a POSIX system (Linux, the BSDs or macOS).
 
+    make test     # run the test suite
+    make debug    # build ted-debug with ASan and UBSan
+
 ## Install
 
 To run `ted` from any directory, install it into `/usr/local/bin`. This
@@ -48,7 +51,11 @@ Without a file name, ted asks for one with `file: `.
 | `ctrl-f` | find |
 | `ctrl-k` | cut line |
 | `ctrl-u` | paste |
+| `ctrl-z` | undo |
+| `ctrl-y` | redo |
 | `ctrl-h` | help |
 
-Arrow keys move the cursor, backspace and delete remove text, and `esc`
-closes prompts and help.
+Arrow keys move the cursor, `home`/`end` jump to the line edges, backspace
+and delete remove text, and `esc` closes prompts and help. `ctrl-f` keeps
+the last query: pressing enter again finds the next match, wrapping at the
+end of the file.
